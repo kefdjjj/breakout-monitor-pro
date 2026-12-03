@@ -125,9 +125,10 @@ with tabs[0]:
                 should_fetch = last_t is None or (now - last_t).total_seconds() >= max(8, refresh)
                 if should_fetch:
                     response = gw.option_chain(int(spec["security_id"]), spec["segment"], expiry)
-                    payload = response.get("data", {}) if isinstance(response, dict) else {}
-                    if not payload:
-                        raise RuntimeError(f"Empty option-chain response: {response}")
+                    # DhanGateway now returns the normalized payload containing last_price + oc.
+                    payload = response
+                    if not payload or "oc" not in payload:
+                        raise RuntimeError(f"Empty/invalid option-chain payload: {payload}")
                     st.session_state[f"chain_{key}"] = payload
                     st.session_state.last_chain_time[key] = now
                 payload = st.session_state.get(f"chain_{key}", {})
