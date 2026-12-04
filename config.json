@@ -1,0 +1,18 @@
+{
+  "underlyings": {
+    "NIFTY": {
+      "label": "NIFTY",
+      "security_id": 13,
+      "segment": "IDX_I",
+      "feed_segment": 0,
+      "instrument_type": "INDEX"
+    },
+    "SENSEX": {
+      "label": "SENSEX",
+      "security_id": 51,
+      "segment": "IDX_I",
+      "feed_segment": 0,
+      "instrument_type": "INDEX"
+    }
+  }
+}
