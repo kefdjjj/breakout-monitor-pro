@@ -18,6 +18,9 @@ from v5_analytics import (
     timeframe_status, supertrend, session_vwap, detect_false_breakout,
     premium_momentum, rank_option_strength, price_only_backtest
 )
+from tsq_option import (
+    OptionPremiumBars, select_atm_contract, calculate_tsq, load_or_fetch_option_history
+)
 
 load_dotenv()
 IST = ZoneInfo("Asia/Kolkata")
@@ -78,6 +81,15 @@ with st.sidebar:
     v5_use_vwap = st.checkbox("Require price-only VWAP proxy alignment", value=False)
     v5_use_premium = st.checkbox("Require option premium momentum", value=False)
     v5_min_premium_change = st.number_input("Minimum option premium change (%)", 0.0, 20.0, 0.2, 0.1)
+    st.divider()
+    st.header("TSQ option indicator")
+    tsq_trend_len = st.number_input("TSQ trend length", 10, 200, 50)
+    tsq_stats_len = st.number_input("Stress lookback", 5, 100, 20)
+    tsq_stress_sigma = st.number_input("Stress threshold (sigma)", 0.5, 5.0, 2.0, 0.1)
+    tsq_channel_len = st.number_input("Regression channel length", 10, 300, 50)
+    tsq_ema_len = st.number_input("HA EMA filter length", 1, 500, 200)
+    tsq_atr_len = st.number_input("TSQ ATR length", 1, 100, 14)
+    tsq_sl_atr = st.number_input("TSQ stop loss ATR", 0.1, 10.0, 1.5, 0.1)
     st.warning("MANUAL MODE: no order-placement code or order API calls.")
 
 st_autorefresh(interval=refresh * 1000, key="refresh_loop")
@@ -230,7 +242,7 @@ st.caption(f"Local market clock: {now:%d %b %Y %H:%M:%S} IST | refresh {refresh}
 if now.weekday() >= 5 or now.hour < 9 or (now.hour == 9 and now.minute < 15) or now.hour > 15 or (now.hour == 15 and now.minute > 30):
     st.warning("Outside regular market hours. Do not interpret old snapshots as live signals.")
 
-tabs = st.tabs(["Live scanner", "GEX & option chain", "DELTA FLIP PRO", "V4 CE / PE confirmation", "V5 MTF & backtest", "Manual approval log", "Setup & diagnostics"])
+tabs = st.tabs(["Live scanner", "GEX & option chain", "DELTA FLIP PRO", "V4 CE / PE confirmation", "V5 MTF & backtest", "TSQ Option Monitor", "Manual approval log", "Setup & diagnostics"])
 signal_rows = []
 
 with tabs[0]:
@@ -755,6 +767,157 @@ with tabs[4]:
         st.divider()
 
 with tabs[5]:
+    st.subheader("Trend Stress Quant + Heikin Ashi Engulfing — Option Premium Monitor")
+    st.caption(
+        "Runs independently on the nearest-ATM NIFTY CE/PE and SENSEX CE/PE option premiums. "
+        "Historical one-minute option candles initialize the calculations; live one-minute bars are "
+        "sampled from Dhan option-chain REST LTP snapshots, not option WebSocket ticks. Signals use completed bars only."
+    )
+    st.warning(
+        "REST snapshot caveat: live option candles are sampled at the dashboard refresh interval. "
+        "Their volume field is snapshot-count activity, not exchange-traded option volume or bid/ask delta. "
+        "A BUY signal is a manual-review idea, not an order."
+    )
+    for key, spec in CFG["underlyings"].items():
+        payload = st.session_state.get(f"chain_{key}", {})
+        if not payload or not payload.get("oc"):
+            st.markdown(f"### {spec['label']}")
+            st.info("Waiting for a valid option-chain snapshot before selecting CE and PE contracts.")
+            continue
+        chain_df = normalize_chain(payload)
+        spot = float(payload.get("last_price") or 0)
+        expiry = st.session_state.get(f"expiry_{key}", "")
+        st.markdown(f"### {spec['label']} — spot {spot:,.2f} | expiry {expiry}")
+        ce = select_atm_contract(chain_df, spot, "CE")
+        pe = select_atm_contract(chain_df, spot, "PE")
+        side_cols = st.columns(2)
+        for side, contract, col in (("CE", ce, side_cols[0]), ("PE", pe, side_cols[1])):
+            with col:
+                st.markdown(f"**{key} {side}**")
+                if not contract:
+                    st.warning(f"No valid near-ATM {side} contract in the current chain.")
+                    continue
+                sid = str(contract["security_id"])
+                store_key = f"TSQOPT:{key}:{expiry}:{sid}"
+                st.caption(
+                    f"Strike {contract['strike']:g} | Security ID {sid} | "
+                    f"Option LTP ₹{float(contract['ltp']):.2f}"
+                )
+                if "tsq_option_monitors" not in st.session_state:
+                    st.session_state.tsq_option_monitors = {}
+                if "tsq_option_errors" not in st.session_state:
+                    st.session_state.tsq_option_errors = {}
+                if "tsq_option_sources" not in st.session_state:
+                    st.session_state.tsq_option_sources = {}
+                monitor = st.session_state.tsq_option_monitors.get(store_key)
+                if monitor is None:
+                    try:
+                        opt_segment = spec.get("option_segment", "NSE_FNO" if key == "NIFTY" else "BSE_FNO")
+                        hist, hist_source = load_or_fetch_option_history(
+                            gw, st.session_state.candle_store_v3, store_key, sid,
+                            opt_segment, spec.get("option_instrument_type", "OPTIDX")
+                        )
+                        monitor = OptionPremiumBars(hist)
+                        st.session_state.tsq_option_monitors[store_key] = monitor
+                        st.session_state.tsq_option_sources[store_key] = hist_source
+                        st.session_state.tsq_option_errors.pop(store_key, None)
+                    except Exception as exc:
+                        st.session_state.tsq_option_errors[store_key] = str(exc)
+                        monitor = OptionPremiumBars()
+                        st.session_state.tsq_option_monitors[store_key] = monitor
+                snapshot_time = st.session_state.last_chain_time.get(key)
+                marker_key = f"tsq_snapshot_seen:{store_key}"
+                if snapshot_time is not None and st.session_state.get(marker_key) != snapshot_time:
+                    closed = monitor.update_snapshot(float(contract["ltp"]), snapshot_time)
+                    st.session_state[marker_key] = snapshot_time
+                    if closed:
+                        st.session_state.candle_store_v3.upsert(store_key, [{
+                            "time": closed["time"], "open": closed["open"], "high": closed["high"],
+                            "low": closed["low"], "close": closed["close"],
+                            "historical_volume": 0, "tick_volume": closed.get("volume", 0),
+                            "source": "live"
+                        }])
+                frame = monitor.frame(include_current=False)
+                snapshot_age = ((datetime.now(IST) - snapshot_time).total_seconds()
+                                if snapshot_time is not None else None)
+                if snapshot_age is None or snapshot_age > max(25, int(refresh) * 3):
+                    st.warning(
+                        f"Option-chain LTP snapshot is stale ({snapshot_age:.0f}s old). "
+                        "Do not treat the displayed last-candle analysis as a live signal."
+                        if snapshot_age is not None else "No accepted option-chain timestamp is available yet."
+                    )
+                tsq_required = max(int(tsq_ema_len), int(tsq_channel_len), int(tsq_stats_len), int(tsq_atr_len))
+                if len(frame) < tsq_required:
+                    st.info(
+                        f"Warming up TSQ on option candles: {len(frame)} / {tsq_required} completed one-minute bars required. "
+                        "Signals remain disabled until the longest configured lookback is populated."
+                    )
+                    if not frame.empty:
+                        st.line_chart(frame.tail(250).set_index("time")[["close"]], height=140)
+                    continue
+                result = calculate_tsq(
+                    frame, trend_len=int(tsq_trend_len), stats_len=int(tsq_stats_len),
+                    stress_sigma=float(tsq_stress_sigma), channel_len=int(tsq_channel_len),
+                    use_ema_filter=True, ema_len=int(tsq_ema_len), atr_len=int(tsq_atr_len),
+                    sl_atr=float(tsq_sl_atr), rr=(1.0, 2.0, 3.0)
+                )
+                err = st.session_state.tsq_option_errors.get(store_key)
+                if err:
+                    st.warning(f"Historical option candle initialization: {err}")
+                if not result.get("ready"):
+                    st.info(
+                        f"Warming up option indicator: {len(frame)} completed one-minute candles. "
+                        f"The HA EMA filter needs approximately {int(tsq_ema_len)} candles before its trend filter is mature."
+                    )
+                    if not frame.empty:
+                        st.line_chart(frame.set_index("time")[["close"]], height=140)
+                    continue
+                m1, m2, m3 = st.columns(3)
+                m1.metric("TSQ signal", result["signal"])
+                m2.metric("Premium trend", result["trend"])
+                m3.metric("Stress Z-score", f"{result['stress_z']:.2f}")
+                m4, m5, m6 = st.columns(3)
+                m4.metric("HA EMA", f"₹{result['ema200']:.2f}")
+                m5.metric("Pearson R", f"{result['pearson_r']:.3f}")
+                m6.metric("Channel quality", result["channel_quality"])
+                flags = []
+                if result["buyer_exhaustion"]:
+                    flags.append("Buyer exhaustion condition")
+                if result["seller_exhaustion"]:
+                    flags.append("Seller exhaustion condition")
+                if result["high_stress"]:
+                    flags.append("High stress")
+                st.write("**Stress / exhaustion:** " + (", ".join(flags) if flags else "Normal / no exhaustion condition"))
+                st.write(
+                    f"**Regression channel:** lower {result['outer_lower']:.2f} | "
+                    f"mid {result['channel_mid']:.2f} | upper {result['outer_upper']:.2f} | "
+                    f"width {result['channel_width_pct']:.2f}%"
+                )
+                if result["signal"] == "BUY OPTION":
+                    st.success("BULLISH HA ENGULFING — potential option-premium BUY; review manually.")
+                    st.write(
+                        f"**Entry:** ₹{result['entry']:.2f} | **SL:** ₹{result['sl']:.2f} | "
+                        f"**T1:** ₹{result['t1']:.2f} | **T2:** ₹{result['t2']:.2f} | **T3:** ₹{result['t3']:.2f}"
+                    )
+                elif result["signal"] == "EXIT / BEARISH WARNING":
+                    st.warning("BEARISH HA ENGULFING — potential weakening/exit warning for this long option.")
+                else:
+                    st.info("WAIT — no confirmed Heikin Ashi engulfing signal on the latest completed option candle.")
+                st.caption(
+                    f"Completed candles: {result['bars']} | Signal candle: {result['signal_time']} | "
+                    f"History source: {st.session_state.tsq_option_sources.get(store_key, 'live snapshots only')}"
+                )
+                plot = frame.tail(250).set_index("time")[["close"]].copy()
+                plot["Channel mid"] = result["channel_mid"]
+                plot["Outer upper"] = result["outer_upper"]
+                plot["Outer lower"] = result["outer_lower"]
+                st.line_chart(plot, height=190)
+    st.caption(
+        "Indicator source attribution: Trend Stress Quant + HA Engulfing by MarkitTick, supplied by the user. "
+        "The uploaded source declares CC BY-NC-SA 4.0; commercial use requires separate permission from the rights holder."
+    )
+
+with tabs[6]:
     st.subheader("Manual approval history")
     st.info("Approval means you reviewed the setup for a possible manual trade. It does not transmit an order or guarantee execution.")
     if st.session_state.approvals:
@@ -766,7 +929,7 @@ with tabs[5]:
     else:
         st.write("No ideas approved yet.")
 
-with tabs[6]:
+with tabs[7]:
     st.subheader("Connection and configuration")
     st.json({
         "Dhan SDK": "dhanhq",
@@ -776,6 +939,7 @@ with tabs[6]:
         "candle_storage": "SQLite data/delta_flip_candles.sqlite3 (deployment filesystem persistence is not guaranteed across rebuilds)",
         "v4_confirmation": "Index breakout + Delta Flip direction agreement + option-chain volume increment + liquidity filters",
         "v5_analytics": "1m/3m/5m/15m completed-bar EMA trend, Supertrend, price-only VWAP proxy, false-breakout scan, option premium strength ranking, price-only backtest",
+        "tsq_option_monitor": "User-supplied TSQ + HA Engulfing adapted to ATM option premiums; historical OPTIDX candles plus REST-snapshot live bars; completed-bar signals; no order execution",
         "execution": "Manual only",
         "order_api_enabled": False,
         "underlyings": CFG["underlyings"],
