@@ -135,8 +135,20 @@ with tabs[0]:
                 chain = normalize_chain(payload)
                 rest_spot = float(payload.get("last_price") or 0)
                 ws_tick = st.session_state.feed_v2.latest(str(spec["security_id"])) if (use_ws and st.session_state.feed_v2) else None
-                spot = float(ws_tick["ltp"]) if ws_tick and ws_tick.get("ltp") else rest_spot
-                tick_age = (datetime.now(IST) - ws_tick["time"]).total_seconds() if ws_tick else None
+                tick_age = (
+                    (datetime.now(IST) - ws_tick["time"]).total_seconds()
+                    if ws_tick and ws_tick.get("time") else None
+                )
+                # Only trust a recent WebSocket tick. Outside market hours, use
+                # the REST underlying last_price as a snapshot, not as a live tick.
+                ws_is_fresh = (
+                    ws_tick is not None
+                    and ws_tick.get("ltp") is not None
+                    and tick_age is not None
+                    and tick_age <= 10
+                )
+                spot = float(ws_tick["ltp"]) if ws_is_fresh else rest_spot
+                active_feed = "WebSocket" if ws_is_fresh else "Option-chain REST snapshot"
                 if spot <= 0 or chain.empty:
                     st.error("No valid spot / option-chain data. Check API access and security ID.")
                     continue
@@ -159,7 +171,7 @@ with tabs[0]:
                 signal["underlying_security_id"] = str(spec["security_id"])
                 signal["option_security_id"] = str(option["security_id"]) if option else ""
                 signal["timestamp"] = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")
-                signal["feed"] = "WebSocket" if ws_tick else "Option-chain REST"
+                signal["feed"] = active_feed
                 signal["tick_age"] = round(tick_age, 1) if tick_age is not None else None
                 st.session_state.signals[key] = signal
                 signal_rows.append(signal)
@@ -168,8 +180,12 @@ with tabs[0]:
                 a.metric("Spot", f"{spot:,.2f}")
                 b.metric("Bias", market["direction"])
                 c.metric("Setup score", f"{signal['score']}/100")
-                if ws_tick and tick_age is not None and tick_age > 10:
-                    st.warning(f"Index tick is stale ({tick_age:.1f}s).")
+                if use_ws and ws_tick and tick_age is not None and tick_age > 10:
+                    st.warning(
+                        f"Index WebSocket tick is stale ({tick_age:.1f}s). "
+                        "Using the option-chain REST spot snapshot instead; "
+                        "do not treat it as a live breakout tick."
+                    )
                 elif signal["direction"] != "WAIT" and signal["score"] >= threshold and option:
                     st.success(f"TRADE IDEA: {signal['direction']} • {signal['score']}/100")
                 else:
@@ -214,39 +230,96 @@ with tabs[0]:
 
 with tabs[1]:
     st.subheader("Strike-wise GEX / OI monitor")
-    st.caption("GEX is an estimated gamma-weighted OI proxy. Open interest does not reveal whether customers or dealers are net long/short options; this is NOT true dealer positioning.")
+    st.caption(
+        "GEX is an estimated gamma-weighted OI proxy. Open interest does not reveal "
+        "whether customers or dealers are net long/short options; this is NOT true dealer positioning."
+    )
+
     for key, spec in CFG["underlyings"].items():
         payload = st.session_state.get(f"chain_{key}", {})
         if not payload:
+            st.info(f"{spec['label']}: no option-chain snapshot is available yet.")
             continue
+
         chain = normalize_chain(payload)
         spot = float(payload.get("last_price") or 0)
-        gex = build_gex_table(chain, spot)
-        st.markdown(f"**{spec['label']}** — spot {spot:,.2f}")
-        if gex.empty:
-            st.info("No gamma/OI fields available in this chain snapshot.")
+        st.markdown(f"**{spec['label']}** — REST underlying LTP: {spot:,.2f}")
+
+        if chain.empty:
+            st.warning("No option contracts could be parsed from this option-chain response.")
             continue
-        # Display 25 strikes nearest to the current spot
-gex["distance_from_spot"] = (
-    gex["strike"] - spot
-).abs()
 
-near_gex = (
-    gex.nsmallest(25, "distance_from_spot")
-       .sort_values("strike")
-)
+        gex = build_gex_table(chain, spot)
+        if gex.empty:
+            st.warning("No gamma/OI fields are available for this chain snapshot.")
+            continue
 
-st.dataframe(
-    near_gex.drop(columns=["distance_from_spot"]),
-    use_container_width=True,
-    hide_index=True
-)
-        call_wall = gex.sort_values("call_oi", ascending=False).iloc[0]
-        put_wall = gex.sort_values("put_oi", ascending=False).iloc[0]
-        x, y = st.columns(2)
-        x.metric("Largest call OI strike", f"{call_wall['strike']:g}")
-        y.metric("Largest put OI strike", f"{put_wall['strike']:g}")
-        st.bar_chart(gex.set_index("strike")[["net_gex_proxy"]])
+        # Select strikes nearest to spot, rather than taking the highest strikes.
+        gex = gex.copy()
+        gex["distance_from_spot"] = (gex["strike"] - spot).abs()
+        near_gex = (
+            gex.nsmallest(25, "distance_from_spot")
+               .sort_values("strike")
+               .drop(columns=["distance_from_spot"])
+        )
+
+        st.dataframe(
+            near_gex,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        # OI walls are calculated from the complete chain, not just the visible 25 strikes.
+        call_candidates = gex[gex["call_oi"] > 0]
+        put_candidates = gex[gex["put_oi"] > 0]
+
+        left, right = st.columns(2)
+        if not call_candidates.empty:
+            call_wall = call_candidates.loc[call_candidates["call_oi"].idxmax()]
+            left.metric(
+                "Largest call OI strike",
+                f"{call_wall['strike']:,.0f}",
+                f"OI {call_wall['call_oi']:,.0f}"
+            )
+        else:
+            left.metric("Largest call OI strike", "Unavailable")
+
+        if not put_candidates.empty:
+            put_wall = put_candidates.loc[put_candidates["put_oi"].idxmax()]
+            right.metric(
+                "Largest put OI strike",
+                f"{put_wall['strike']:,.0f}",
+                f"OI {put_wall['put_oi']:,.0f}"
+            )
+        else:
+            right.metric("Largest put OI strike", "Unavailable")
+
+        if not (gex["call_oi"].gt(0).any() or gex["put_oi"].gt(0).any()):
+            st.error(
+                "The parsed option chain contains zero call and put OI across all strikes. "
+                "Check the raw Dhan response and security ID before relying on this display."
+            )
+
+        st.bar_chart(
+            near_gex.set_index("strike")[["net_gex_proxy"]],
+            use_container_width=True
+        )
+
+        with st.expander(f"{spec['label']} parsed option-chain diagnostics"):
+            nonzero_counts = {
+                field: int((chain[field] > 0).sum())
+                for field in ("ltp", "oi", "volume", "gamma", "bid", "ask")
+                if field in chain.columns
+            }
+            st.json({
+                "selected_expiry": st.session_state.get(f"expiry_{key}"),
+                "REST_spot": spot,
+                "parsed_contract_rows": int(len(chain)),
+                "strike_count": int(chain["strike"].nunique()),
+                "strike_min": float(chain["strike"].min()),
+                "strike_max": float(chain["strike"].max()),
+                "contracts_with_nonzero_values": nonzero_counts,
+            })
 
 with tabs[2]:
     st.subheader("Manual approval history")
@@ -264,7 +337,7 @@ with tabs[3]:
     st.subheader("Connection and configuration")
     st.json({
         "Dhan SDK": "dhanhq",
-        "index_feed": "WebSocket" if use_ws else "Disabled",
+        "index_feed": "WebSocket enabled; stale ticks fall back to REST snapshot" if use_ws else "Disabled; REST snapshot only",
         "option_chain": "REST snapshots",
         "execution": "Manual only",
         "order_api_enabled": False,
