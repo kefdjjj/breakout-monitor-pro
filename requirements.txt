@@ -1,7 +1,0 @@
-dhanhq>=2.1.0
-streamlit>=1.38
-streamlit-autorefresh>=1.0.1
-pandas>=2.0
-numpy>=1.26
-python-dotenv>=1.0
-requests>=2.31
