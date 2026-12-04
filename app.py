@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 from dhan_client import DhanGateway
 from engine import normalize_chain, BreakoutEngine, choose_option, build_gex_table, make_signal
 from market_stream import IndexFeed
+from delta_flip import DeltaFlipMonitor
 
 load_dotenv()
 IST = ZoneInfo("Asia/Kolkata")
@@ -44,6 +45,21 @@ with st.sidebar:
     st.divider()
     use_ws = st.toggle("Use live index WebSocket", value=True)
     st.caption("WebSocket is used for index ticks. Option-chain analytics remain REST snapshots.")
+    st.divider()
+    st.header("DELTA FLIP PRO settings")
+    delta_length = st.number_input("Delta smoothing", 1, 100, 14)
+    delta_threshold = st.number_input("Delta flip threshold (%)", 1.0, 100.0, 10.0, 1.0)
+    use_cumulative = st.checkbox("Cumulative delta filter", value=True)
+    ema_length = st.number_input("Trend EMA", 1, 500, 200)
+    use_ema = st.checkbox("Enable EMA filter", value=True)
+    volume_length = st.number_input("Volume average", 1, 200, 20)
+    volume_multiplier = st.number_input("Volume multiplier", 0.1, 5.0, 1.0, 0.1)
+    use_volume = st.checkbox("Enable volume filter", value=True)
+    atr_length = st.number_input("ATR length", 1, 100, 14)
+    sl_multiplier = st.number_input("Stop loss ATR", 0.1, 10.0, 1.5, 0.1)
+    rr1 = st.number_input("Target 1 RR", 0.1, 10.0, 1.0, 0.1)
+    rr2 = st.number_input("Target 2 RR", 0.1, 10.0, 2.0, 0.1)
+    rr3 = st.number_input("Target 3 RR", 0.1, 10.0, 3.0, 0.1)
     st.warning("MANUAL MODE: no order-placement code or order API calls.")
 
 st_autorefresh(interval=refresh * 1000, key="refresh_loop")
@@ -77,6 +93,23 @@ if "signals" not in st.session_state:
     st.session_state.signals = {}
 if "last_chain_time" not in st.session_state:
     st.session_state.last_chain_time = {}
+if "delta_flip_monitors" not in st.session_state:
+    st.session_state.delta_flip_monitors = {}
+
+delta_settings = {
+    "delta_length": int(delta_length), "delta_threshold": float(delta_threshold),
+    "use_cumulative": bool(use_cumulative), "ema_length": int(ema_length),
+    "use_ema": bool(use_ema), "volume_length": int(volume_length),
+    "volume_multiplier": float(volume_multiplier), "use_volume": bool(use_volume),
+    "atr_length": int(atr_length), "sl_multiplier": float(sl_multiplier),
+    "rr1": float(rr1), "rr2": float(rr2), "rr3": float(rr3),
+}
+for monitor_key in CFG["underlyings"]:
+    existing = st.session_state.delta_flip_monitors.get(monitor_key)
+    if existing is None or getattr(existing, "_settings", None) != delta_settings:
+        monitor = DeltaFlipMonitor(**delta_settings)
+        monitor._settings = delta_settings.copy()
+        st.session_state.delta_flip_monitors[monitor_key] = monitor
 
 # Start one shared feed for both index instruments. Index security IDs are configurable.
 if use_ws and st.session_state.feed_v2 is None:
@@ -102,7 +135,7 @@ st.caption(f"Local market clock: {now:%d %b %Y %H:%M:%S} IST | refresh {refresh}
 if now.weekday() >= 5 or now.hour < 9 or (now.hour == 9 and now.minute < 15) or now.hour > 15 or (now.hour == 15 and now.minute > 30):
     st.warning("Outside regular market hours. Do not interpret old snapshots as live signals.")
 
-tabs = st.tabs(["Live scanner", "GEX & option chain", "Manual approval log", "Setup & diagnostics"])
+tabs = st.tabs(["Live scanner", "GEX & option chain", "DELTA FLIP PRO", "Manual approval log", "Setup & diagnostics"])
 signal_rows = []
 
 with tabs[0]:
@@ -162,6 +195,9 @@ with tabs[0]:
                     for tick_index, tick in enumerate(buffered_ticks):
                         tick_chain = chain if tick_index == len(buffered_ticks) - 1 else pd.DataFrame()
                         market = engine.update(float(tick["ltp"]), tick_chain, tick["time"])
+                        st.session_state.delta_flip_monitors[key].update_tick(
+                            float(tick["ltp"]), tick["time"]
+                        )
                     spot = float(buffered_ticks[-1]["ltp"])
                 else:
                     market = engine.update(spot, chain)
@@ -322,6 +358,57 @@ with tabs[1]:
             })
 
 with tabs[2]:
+    st.subheader("DELTA FLIP PRO — BUY / SELL monitor")
+    st.caption("Python port of your Pine Script. Signals are evaluated only on completed one-minute bars.")
+    st.warning(
+        "Index feeds do not provide traded index volume. This version uses received WebSocket tick-count "
+        "per minute as a volume-activity proxy. Delta and volume conditions are estimates and will not "
+        "exactly match TradingView or true exchange traded volume."
+    )
+
+    for key, spec in CFG["underlyings"].items():
+        monitor = st.session_state.delta_flip_monitors[key]
+        snap = monitor.snapshot()
+        latest = snap["latest"]
+        st.markdown(f"### {spec['label']}")
+        if latest is None:
+            st.info("Waiting for enough live one-minute WebSocket candles. No historical signals are fabricated.")
+            st.caption(f"Closed bars collected: {snap['bars_count']}")
+            continue
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Signal", latest["direction"])
+        c2.metric("Smoothed delta", f"{latest['delta_percent']:.2f}%")
+        c3.metric("Trend EMA", f"{latest['ema']:,.2f}")
+        c4.metric("ATR", f"{latest['atr']:.2f}")
+
+        if latest["direction"] == "BUY":
+            st.success(f"DELTA FLIP BUY — candle close {latest['close']:,.2f}")
+        elif latest["direction"] == "SELL":
+            st.warning(f"DELTA FLIP SELL — candle close {latest['close']:,.2f}")
+        else:
+            st.info(f"WAIT — latest closed candle {latest['close']:,.2f}")
+
+        if latest["entry"] is not None:
+            st.write(
+                f"**Entry:** {latest['entry']:,.2f} | **SL:** {latest['sl']:,.2f} | "
+                f"**T1:** {latest['t1']:,.2f} | **T2:** {latest['t2']:,.2f} | **T3:** {latest['t3']:,.2f}"
+            )
+        st.write(
+            f"**Tick activity proxy:** {latest['volume_proxy']:.0f} | "
+            f"**Average activity:** {latest['average_volume_proxy']:.1f} | "
+            f"**Cumulative delta proxy:** {latest['cumulative_delta']:.1f}"
+        )
+        if snap["bars"]:
+            chart = pd.DataFrame(snap["bars"]).set_index("time")
+            st.line_chart(chart[["close"]], height=180)
+        st.caption(
+            f"Bars: {snap['bars_count']} | Delta EMA {delta_length}, threshold ±{delta_threshold:g}%, "
+            f"trend EMA {ema_length}, ATR {atr_length}, SL {sl_multiplier:g}×ATR, "
+            f"targets {rr1:g}R/{rr2:g}R/{rr3:g}R."
+        )
+
+with tabs[3]:
     st.subheader("Manual approval history")
     st.info("Approval means you reviewed the setup for a possible manual trade. It does not transmit an order or guarantee execution.")
     if st.session_state.approvals:
@@ -333,12 +420,13 @@ with tabs[2]:
     else:
         st.write("No ideas approved yet.")
 
-with tabs[3]:
+with tabs[4]:
     st.subheader("Connection and configuration")
     st.json({
         "Dhan SDK": "dhanhq",
         "index_feed": "WebSocket enabled; stale ticks fall back to REST snapshot" if use_ws else "Disabled; REST snapshot only",
         "option_chain": "REST snapshots",
+        "delta_flip_monitor": "1-minute index tick bars; tick-count volume proxy, not traded volume",
         "execution": "Manual only",
         "order_api_enabled": False,
         "underlyings": CFG["underlyings"]
