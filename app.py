@@ -372,8 +372,17 @@ with tabs[2]:
         latest = snap["latest"]
         st.markdown(f"### {spec['label']}")
         if latest is None:
-            st.info("Waiting for enough live one-minute WebSocket candles. No historical signals are fabricated.")
-            st.caption(f"Closed bars collected: {snap['bars_count']}")
+            st.info(
+                "Warming up DELTA FLIP PRO. Signals are disabled until the configured "
+                "indicator history has been collected from live WebSocket candles."
+            )
+            progress = min(1.0, snap["bars_count"] / max(1, snap["required_bars"]))
+            st.progress(progress)
+            st.caption(
+                f"Closed one-minute bars: {snap['bars_count']} / {snap['required_bars']} "
+                f"· Remaining: {snap['warmup_remaining']}. "
+                "With EMA 200 enabled, at least 200 completed candles are required."
+            )
             continue
 
         c1, c2, c3, c4 = st.columns(4)
