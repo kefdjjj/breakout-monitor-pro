@@ -226,7 +226,21 @@ with tabs[1]:
         if gex.empty:
             st.info("No gamma/OI fields available in this chain snapshot.")
             continue
-        st.dataframe(gex.head(25), use_container_width=True, hide_index=True)
+        # Display 25 strikes nearest to the current spot
+gex["distance_from_spot"] = (
+    gex["strike"] - spot
+).abs()
+
+near_gex = (
+    gex.nsmallest(25, "distance_from_spot")
+       .sort_values("strike")
+)
+
+st.dataframe(
+    near_gex.drop(columns=["distance_from_spot"]),
+    use_container_width=True,
+    hide_index=True
+)
         call_wall = gex.sort_values("call_oi", ascending=False).iloc[0]
         put_wall = gex.sort_values("put_oi", ascending=False).iloc[0]
         x, y = st.columns(2)
