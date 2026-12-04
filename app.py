@@ -21,6 +21,7 @@ from v5_analytics import (
 from tsq_option import (
     OptionPremiumBars, select_atm_contract, calculate_tsq, load_or_fetch_option_history
 )
+from nr7_option import calculate_nr7
 
 load_dotenv()
 IST = ZoneInfo("Asia/Kolkata")
@@ -90,6 +91,11 @@ with st.sidebar:
     tsq_ema_len = st.number_input("HA EMA filter length", 1, 500, 200)
     tsq_atr_len = st.number_input("TSQ ATR length", 1, 100, 14)
     tsq_sl_atr = st.number_input("TSQ stop loss ATR", 0.1, 10.0, 1.5, 0.1)
+    st.divider()
+    st.header("NR7 options breakout")
+    nr7_buffer = st.number_input("NR7 breakout buffer (%)", 0.0, 2.0, 0.05, 0.05)
+    nr7_atr_period = st.number_input("NR7 ATR period", 2, 50, 14)
+    st.caption("NR7 uses the narrowest range among seven completed option candles. Breakouts require a completed candle close.")
     st.warning("MANUAL MODE: no order-placement code or order API calls.")
 
 st_autorefresh(interval=refresh * 1000, key="refresh_loop")
@@ -242,7 +248,7 @@ st.caption(f"Local market clock: {now:%d %b %Y %H:%M:%S} IST | refresh {refresh}
 if now.weekday() >= 5 or now.hour < 9 or (now.hour == 9 and now.minute < 15) or now.hour > 15 or (now.hour == 15 and now.minute > 30):
     st.warning("Outside regular market hours. Do not interpret old snapshots as live signals.")
 
-tabs = st.tabs(["Live scanner", "GEX & option chain", "DELTA FLIP PRO", "V4 CE / PE confirmation", "V5 MTF & backtest", "TSQ Option Monitor", "Manual approval log", "Setup & diagnostics"])
+tabs = st.tabs(["Live scanner", "GEX & option chain", "DELTA FLIP PRO", "V4 CE / PE confirmation", "V5 MTF & backtest", "TSQ Option Monitor", "NR7 Options Breakout", "Manual approval log", "Setup & diagnostics"])
 signal_rows = []
 
 with tabs[0]:
@@ -918,6 +924,62 @@ with tabs[5]:
     )
 
 with tabs[6]:
+    st.subheader("NR7 — Narrowest Range of Seven Bars | Options Breakout")
+    st.caption("Runs independently on NIFTY CE/PE and SENSEX CE/PE option-premium candles. Reuses TSQ option candle history and live snapshot-built bars; makes no extra Dhan API calls.")
+    st.warning("BUY OPTION requires a completed one-minute premium candle to close above the previous NR7 candle high. A premium breakdown is an exit/avoid warning only, not a short-option recommendation. Live option bars are sampled from REST option-chain LTP snapshots and can miss intraminute moves.")
+    monitors=st.session_state.get("tsq_option_monitors", {})
+    sources=st.session_state.get("tsq_option_sources", {})
+    any_contract=False
+    for key,spec in CFG["underlyings"].items():
+        payload=st.session_state.get(f"chain_{key}", {})
+        if not payload or not payload.get("oc"):
+            st.markdown(f"### {spec['label']}")
+            st.info("Waiting for a valid option-chain snapshot and selected contracts.")
+            continue
+        chain_df=normalize_chain(payload); spot=float(payload.get("last_price") or 0)
+        expiry=st.session_state.get(f"expiry_{key}", "")
+        st.markdown(f"### {spec['label']} — spot {spot:,.2f} | expiry {expiry}")
+        ce=select_atm_contract(chain_df,spot,"CE"); pe=select_atm_contract(chain_df,spot,"PE")
+        side_cols=st.columns(2)
+        for side,contract,col in (("CE",ce,side_cols[0]),("PE",pe,side_cols[1])):
+            with col:
+                st.markdown(f"**{key} {side}**")
+                if not contract:
+                    st.warning(f"No valid near-ATM {side} contract is available."); continue
+                sid=str(contract["security_id"]); store_key=f"TSQOPT:{key}:{expiry}:{sid}"
+                monitor=monitors.get(store_key)
+                if monitor is None:
+                    st.info("Option candle history is not initialized yet. The TSQ tab must first initialize this contract."); continue
+                any_contract=True
+                frame=monitor.frame(include_current=False)
+                snap_time=st.session_state.last_chain_time.get(key)
+                snap_age=(datetime.now(IST)-snap_time).total_seconds() if snap_time is not None else None
+                if snap_age is None or snap_age>max(25,int(refresh)*3):
+                    st.warning("Option-chain snapshot is stale. Do not treat the analysis as a live signal.")
+                result=calculate_nr7(frame,lookback=7,atr_period=int(nr7_atr_period),breakout_buffer_pct=float(nr7_buffer))
+                st.caption(f"Strike {float(contract['strike']):g} | Security ID {sid} | Premium ₹{float(contract['ltp']):.2f} | History: {sources.get(store_key,'not available')}")
+                if not result["ready"]:
+                    st.info(f"NR7 warming up: {result['bars']} / {result['required']} completed one-minute candles."); continue
+                c1,c2,c3=st.columns(3)
+                c1.metric("NR7 status","SETUP" if result["is_nr7"] else "NO SETUP")
+                c2.metric("Premium close",f"₹{result['close']:.2f}")
+                c3.metric("NR7 range",f"₹{result['setup_range']:.2f}")
+                st.write(f"**NR7 high:** ₹{result['setup_high']:.2f} | **NR7 low:** ₹{result['setup_low']:.2f} | **Breakout trigger:** ₹{result['upper_trigger']:.2f}")
+                if result["signal"]=="BUY OPTION":
+                    st.success(f"BUY {key} {side} — NR7 premium breakout confirmed")
+                    st.write(f"**Entry:** ₹{result['entry']:.2f} | **SL:** ₹{result['sl']:.2f}")
+                    st.write(f"**T1:** ₹{result['t1']:.2f} | **T2:** ₹{result['t2']:.2f} | **T3:** ₹{result['t3']:.2f}")
+                elif result["signal"]=="PREMIUM BREAKDOWN":
+                    st.warning("PREMIUM BREAKDOWN — avoid fresh long entry / review existing long option.")
+                else:
+                    st.info(result["reason"])
+                st.caption(f"Completed bars: {result['bars']} | Setup candle: {result['setup_time']} | Signal candle: {result['signal_time']} | ATR({int(nr7_atr_period)}): ₹{result['atr']:.2f}")
+                if not frame.empty:
+                    st.line_chart(frame.tail(100).set_index("time")[["close"]],height=150)
+    if not any_contract:
+        st.info("NR7 becomes available after TSQ initializes the current ATM CE and PE candle streams.")
+
+with tabs[7]:
     st.subheader("Manual approval history")
     st.info("Approval means you reviewed the setup for a possible manual trade. It does not transmit an order or guarantee execution.")
     if st.session_state.approvals:
@@ -929,7 +991,7 @@ with tabs[6]:
     else:
         st.write("No ideas approved yet.")
 
-with tabs[7]:
+with tabs[8]:
     st.subheader("Connection and configuration")
     st.json({
         "Dhan SDK": "dhanhq",
@@ -940,6 +1002,7 @@ with tabs[7]:
         "v4_confirmation": "Index breakout + Delta Flip direction agreement + option-chain volume increment + liquidity filters",
         "v5_analytics": "1m/3m/5m/15m completed-bar EMA trend, Supertrend, price-only VWAP proxy, false-breakout scan, option premium strength ranking, price-only backtest",
         "tsq_option_monitor": "User-supplied TSQ + HA Engulfing adapted to ATM option premiums; historical OPTIDX candles plus REST-snapshot live bars; completed-bar signals; no order execution",
+        "nr7_options": "NR7 narrowest range of 7 completed option candles; CE/PE premium-specific; close-confirmed; entry/SL/T1/T2/T3; reuses TSQ candle streams and makes no extra Dhan API calls",
         "execution": "Manual only",
         "order_api_enabled": False,
         "underlyings": CFG["underlyings"],

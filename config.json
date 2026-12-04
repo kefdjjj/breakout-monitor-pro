@@ -5,14 +5,18 @@
       "security_id": 13,
       "segment": "IDX_I",
       "feed_segment": 0,
-      "instrument_type": "INDEX"
+      "instrument_type": "INDEX",
+      "option_segment": "NSE_FNO",
+      "option_instrument_type": "OPTIDX"
     },
     "SENSEX": {
       "label": "SENSEX",
       "security_id": 51,
       "segment": "IDX_I",
       "feed_segment": 0,
-      "instrument_type": "INDEX"
+      "instrument_type": "INDEX",
+      "option_segment": "BSE_FNO",
+      "option_instrument_type": "OPTIDX"
     }
   }
 }

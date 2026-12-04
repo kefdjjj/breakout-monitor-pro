@@ -94,3 +94,23 @@ The Dhan token must have Data API access. Confirm the `security_id`, `segment` a
 - Fixed Dhan expiry-list parsing for nested successful responses such as `data.data` where the inner object also carries `status: success`.
 - The parser follows only known wrapper keys (`data`, `expiries`, `expiry_dates`, `expiryDates`, `expiry_list`) and never sorts/uses dictionary keys as expiry values.
 - Added nested option-chain response unwrapping and regression tests.
+
+
+## V5.3 — TSQ + Heikin Ashi option-premium monitor
+- Added a TSQ Option Monitor for the nearest-ATM NIFTY CE, NIFTY PE, SENSEX CE and SENSEX PE contracts, independently.
+- Initializes option-premium OHLC from Dhan historical one-minute OPTIDX candles and stores candles in the existing SQLite CandleStore.
+- Builds live one-minute option premium bars from successive Dhan option-chain REST LTP snapshots. These are sampled snapshots, not option WebSocket ticks; snapshot-count activity is not exchange traded volume.
+- Ports the supplied stress z-score, 50-period trend EMA, buyer/seller exhaustion conditions, regression channel (HLC3, Pearson R, inner/outer deviations), manual Heikin Ashi engulfing and EMA filter. Signals use completed bars only.
+- A bullish HA engulfing is shown as a potential long-option BUY review signal; bearish HA engulfing is an exit/weakness warning. ATR-based entry/SL/T1/T2/T3 are an added risk overlay, not part of the supplied Pine indicator.
+- Signals are disabled until the configured longest lookback is populated. No order placement is implemented.
+
+### Attribution and source licence
+The TSQ + HA Engulfing source was supplied by the user and attributes copyright to MarkitTick under Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0): https://creativecommons.org/licenses/by-nc-sa/4.0/. This adaptation retains attribution and is shared under the same licence terms. The licence is non-commercial; obtain separate permission from the rights holder before commercial use.
+
+
+## NR7 Options Breakout
+- Added an NR7 Options Breakout tab for NIFTY CE/PE and SENSEX CE/PE premiums.
+- NR7 setup: previous completed candle has the narrowest high-low range among seven completed candles; the next completed candle must close beyond the setup high/low.
+- Bullish premium breakout creates a manual BUY OPTION idea with the NR7 low as stop and 1R/2R/3R targets. Premium breakdown is exit/avoid warning only, never a short-option instruction.
+- Reuses the TSQ option candle monitor; no extra Dhan option-chain API requests are added.
+- Live option bars are sampled from REST option-chain LTP snapshots and are not exchange tick-by-tick option candles.
