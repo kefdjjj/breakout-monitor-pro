@@ -79,7 +79,13 @@ class DeltaFlipMonitor:
         return None
 
     def _calculate_closed_bars(self):
-        if len(self.bars) < 2:
+        required_bars = max(
+            self.ema_length if self.use_ema else 1,
+            self.volume_length if self.use_volume else 1,
+            self.atr_length,
+            self.delta_length + 1,
+        )
+        if len(self.bars) < required_bars:
             return
 
         df = pd.DataFrame(list(self.bars))
@@ -165,10 +171,19 @@ class DeltaFlipMonitor:
     def snapshot(self):
         latest = getattr(self, "latest", None)
         current = self.current.copy() if self.current else None
+        required_bars = max(
+            self.ema_length if self.use_ema else 1,
+            self.volume_length if self.use_volume else 1,
+            self.atr_length,
+            self.delta_length + 1,
+        )
         return {
             "latest": latest,
             "last_trade_signal": self.last_signal,
             "current_bar": current,
             "bars_count": len(self.bars),
+            "required_bars": required_bars,
+            "warmup_remaining": max(0, required_bars - len(self.bars)),
+            "ready": len(self.bars) >= required_bars,
             "bars": list(self.bars)[-300:],
         }
