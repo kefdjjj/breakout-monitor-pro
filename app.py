@@ -88,7 +88,7 @@ with st.sidebar:
     tsq_stats_len = st.number_input("Stress lookback", 5, 100, 20)
     tsq_stress_sigma = st.number_input("Stress threshold (sigma)", 0.5, 5.0, 2.0, 0.1)
     tsq_channel_len = st.number_input("Regression channel length", 10, 300, 50)
-    tsq_ema_len = st.number_input("HA EMA filter length", 1, 500, 200)
+    tsq_ema_len = st.number_input("HA EMA filter length", 1, 500, 50)
     tsq_atr_len = st.number_input("TSQ ATR length", 1, 100, 14)
     tsq_sl_atr = st.number_input("TSQ stop loss ATR", 0.1, 10.0, 1.5, 0.1)
     st.divider()
@@ -97,6 +97,31 @@ with st.sidebar:
     nr7_atr_period = st.number_input("NR7 ATR period", 2, 50, 14)
     st.caption("NR7 uses the narrowest range among seven completed option candles. Breakouts require a completed candle close.")
     st.warning("MANUAL MODE: no order-placement code or order API calls.")
+
+
+def resample_completed_option_bars(frame, minutes):
+    """Aggregate completed one-minute option-premium candles into completed N-minute bars."""
+    if frame is None or frame.empty:
+        return pd.DataFrame(columns=["time", "open", "high", "low", "close", "volume"])
+    d = frame.copy()
+    d["time"] = pd.to_datetime(d["time"], errors="coerce")
+    for col in ("open", "high", "low", "close"):
+        d[col] = pd.to_numeric(d[col], errors="coerce")
+    d["volume"] = pd.to_numeric(d.get("volume", 0), errors="coerce").fillna(0)
+    d = d.dropna(subset=["time", "open", "high", "low", "close"]).sort_values("time")
+    d = d.drop_duplicates("time", keep="last")
+    if int(minutes) > 1:
+        d = d.set_index("time").resample(
+            f"{int(minutes)}min", origin="start_day", label="left", closed="left"
+        ).agg({"open":"first","high":"max","low":"min","close":"last","volume":"sum"}).dropna().reset_index()
+    now = pd.Timestamp.now(tz="Asia/Kolkata")
+    times = pd.to_datetime(d["time"], errors="coerce")
+    if times.dt.tz is None:
+        times = times.dt.tz_localize("Asia/Kolkata")
+    else:
+        times = times.dt.tz_convert("Asia/Kolkata")
+    return d.loc[times + pd.Timedelta(minutes=int(minutes)) <= now].reset_index(drop=True)
+
 
 st_autorefresh(interval=refresh * 1000, key="refresh_loop")
 
@@ -509,72 +534,53 @@ with tabs[1]:
             })
 
 with tabs[2]:
-    st.subheader("DELTA FLIP PRO — BUY / SELL monitor")
-    st.caption("Python port of your Pine Script. Signals are evaluated only on completed one-minute bars.")
+    st.subheader("DELTA FLIP PRO — Multi-Timeframe BUY / SELL monitor")
+    st.caption("Signals are evaluated on completed 1m, 3m, 5m and 15m candles aggregated from the live index tick-built 1m stream.")
     st.warning(
-        "Historical index OHLC is used to initialize EMA/ATR. The Dhan index feed does not provide "
-        "exchange-traded index volume, so delta, cumulative delta and volume filters use live tick-count "
-        "per minute as an activity proxy. These are estimates, not true bid/ask delta or TradingView volume."
+        "Index volume is unavailable as exchange-traded volume. Delta, cumulative delta and volume filters use "
+        "live WebSocket tick-count activity as a proxy. Higher-timeframe activity sums the constituent 1m tick counts."
     )
-
     for key, spec in CFG["underlyings"].items():
         monitor = st.session_state.delta_flip_monitors[key]
-        snap = monitor.snapshot()
-        latest = snap["latest"]
         st.markdown(f"### {spec['label']}")
-        if latest is None:
-            hist_status = st.session_state.delta_history_loaded_v3.get(key, {})
-            st.info(
-                "Historical OHLC initializes EMA/ATR. The live delta and tick-activity filters "
-                "then collect completed WebSocket candles before signals are enabled."
-            )
-            price_progress = min(1.0, snap["bars_count"] / max(1, snap["required_price_bars"]))
-            live_progress = min(1.0, snap["live_count"] / max(1, snap["required_live_bars"]))
-            st.caption(
-                f"Price history: {snap['bars_count']} bars / {snap['required_price_bars']} required "
-                f"({snap['historical_count']} historical, {snap['live_count']} live)"
-            )
-            st.progress(price_progress)
-            st.caption(
-                f"Live delta/volume proxy warm-up: {snap['live_count']} / "
-                f"{snap['required_live_bars']} live bars"
-            )
-            st.progress(live_progress)
-            if hist_status.get("error"):
-                st.warning(f"Historical initialization issue: {hist_status['error']}")
-            continue
-
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Signal", latest["direction"])
-        c2.metric("Smoothed delta", f"{latest['delta_percent']:.2f}%")
-        c3.metric("Trend EMA", f"{latest['ema']:,.2f}")
-        c4.metric("ATR", f"{latest['atr']:.2f}")
-
-        if latest["direction"] == "BUY":
-            st.success(f"DELTA FLIP BUY — candle close {latest['close']:,.2f}")
-        elif latest["direction"] == "SELL":
-            st.warning(f"DELTA FLIP SELL — candle close {latest['close']:,.2f}")
-        else:
-            st.info(f"WAIT — latest closed candle {latest['close']:,.2f}")
-
-        if latest["entry"] is not None:
-            st.write(
-                f"**Entry:** {latest['entry']:,.2f} | **SL:** {latest['sl']:,.2f} | "
-                f"**T1:** {latest['t1']:,.2f} | **T2:** {latest['t2']:,.2f} | **T3:** {latest['t3']:,.2f}"
-            )
-        st.write(
-            f"**Tick activity proxy:** {latest['volume_proxy']:.0f} | "
-            f"**Average activity:** {latest['average_volume_proxy']:.1f} | "
-            f"**Cumulative delta proxy:** {latest['cumulative_delta']:.1f}"
-        )
+        mtf_results = [monitor.calculate_timeframe(tf) for tf in (1, 3, 5, 15)]
+        rows = []
+        for item in mtf_results:
+            rows.append({
+                "Timeframe": item["timeframe"], "Status": "READY" if item.get("ready") else "WARMING UP",
+                "Signal": item.get("direction", "WAIT"),
+                "Close": round(item["close"], 2) if item.get("ready") else "—",
+                "Delta %": round(item["delta_percent"], 2) if item.get("ready") else "—",
+                "Trend EMA": round(item["ema"], 2) if item.get("ready") else "—",
+                "Tick proxy": round(item["volume_proxy"], 0) if item.get("ready") else "—",
+                "Completed bars": item.get("bars", 0),
+            })
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        for item in mtf_results:
+            with st.expander(f"{item['timeframe']} DELTA FLIP — {item.get('direction','WAIT')}"):
+                if not item.get("ready"):
+                    st.info(item.get("reason", "Waiting for completed candles."))
+                    continue
+                a,b,c,d = st.columns(4)
+                a.metric("Signal", item["direction"])
+                b.metric("Smoothed delta", f"{item['delta_percent']:.2f}%")
+                c.metric("Trend EMA", f"{item['ema']:,.2f}")
+                d.metric("ATR", f"{item['atr']:.2f}")
+                st.write(
+                    f"**Close:** {item['close']:,.2f} | **Tick activity proxy:** {item['volume_proxy']:.0f} | "
+                    f"**Average activity:** {item['average_volume_proxy']:.1f} | "
+                    f"**Cumulative delta proxy:** {item['cumulative_delta']:.1f}"
+                )
+                if item["entry"] is not None:
+                    st.write(
+                        f"**Entry:** {item['entry']:,.2f} | **SL:** {item['sl']:,.2f} | "
+                        f"**T1:** {item['t1']:,.2f} | **T2:** {item['t2']:,.2f} | **T3:** {item['t3']:,.2f}"
+                    )
+                st.caption(f"Latest completed {item['timeframe']} candle: {item['time']} | Completed bars: {item['bars']} | Live HTF bars: {item.get('live_bars',0)}")
+        snap = monitor.snapshot()
         if snap["bars"]:
             chart = pd.DataFrame(snap["bars"]).set_index("time")
-            st.line_chart(chart[["close"]], height=180)
-        st.caption(
-            f"Bars: {snap['bars_count']} | Delta EMA {delta_length}, threshold ±{delta_threshold:g}%, "
-            f"trend EMA {ema_length}, ATR {atr_length}, SL {sl_multiplier:g}×ATR, "
-            f"targets {rr1:g}R/{rr2:g}R/{rr3:g}R."
-        )
+            st.line_chart(chart[["close"]].tail(250), height=180)
 
 with tabs[3]:
     st.subheader("V4 — Breakout + DELTA FLIP + Option Volume")
@@ -852,72 +858,82 @@ with tabs[5]:
                         "Do not treat the displayed last-candle analysis as a live signal."
                         if snapshot_age is not None else "No accepted option-chain timestamp is available yet."
                     )
-                tsq_required = max(int(tsq_ema_len), int(tsq_channel_len), int(tsq_stats_len), int(tsq_atr_len))
-                if len(frame) < tsq_required:
-                    st.info(
-                        f"Warming up TSQ on option candles: {len(frame)} / {tsq_required} completed one-minute bars required. "
-                        "Signals remain disabled until the longest configured lookback is populated."
-                    )
-                    if not frame.empty:
-                        st.line_chart(frame.tail(250).set_index("time")[["close"]], height=140)
-                    continue
-                result = calculate_tsq(
-                    frame, trend_len=int(tsq_trend_len), stats_len=int(tsq_stats_len),
-                    stress_sigma=float(tsq_stress_sigma), channel_len=int(tsq_channel_len),
-                    use_ema_filter=True, ema_len=int(tsq_ema_len), atr_len=int(tsq_atr_len),
-                    sl_atr=float(tsq_sl_atr), rr=(1.0, 2.0, 3.0)
-                )
                 err = st.session_state.tsq_option_errors.get(store_key)
                 if err:
                     st.warning(f"Historical option candle initialization: {err}")
-                if not result.get("ready"):
-                    st.info(
-                        f"Warming up option indicator: {len(frame)} completed one-minute candles. "
-                        f"The HA EMA filter needs approximately {int(tsq_ema_len)} candles before its trend filter is mature."
-                    )
-                    if not frame.empty:
-                        st.line_chart(frame.set_index("time")[["close"]], height=140)
-                    continue
-                m1, m2, m3 = st.columns(3)
-                m1.metric("TSQ signal", result["signal"])
-                m2.metric("Premium trend", result["trend"])
-                m3.metric("Stress Z-score", f"{result['stress_z']:.2f}")
-                m4, m5, m6 = st.columns(3)
-                m4.metric("HA EMA", f"₹{result['ema200']:.2f}")
-                m5.metric("Pearson R", f"{result['pearson_r']:.3f}")
-                m6.metric("Channel quality", result["channel_quality"])
-                flags = []
-                if result["buyer_exhaustion"]:
-                    flags.append("Buyer exhaustion condition")
-                if result["seller_exhaustion"]:
-                    flags.append("Seller exhaustion condition")
-                if result["high_stress"]:
-                    flags.append("High stress")
-                st.write("**Stress / exhaustion:** " + (", ".join(flags) if flags else "Normal / no exhaustion condition"))
-                st.write(
-                    f"**Regression channel:** lower {result['outer_lower']:.2f} | "
-                    f"mid {result['channel_mid']:.2f} | upper {result['outer_upper']:.2f} | "
-                    f"width {result['channel_width_pct']:.2f}%"
-                )
-                if result["signal"] == "BUY OPTION":
-                    st.success("BULLISH HA ENGULFING — potential option-premium BUY; review manually.")
-                    st.write(
-                        f"**Entry:** ₹{result['entry']:.2f} | **SL:** ₹{result['sl']:.2f} | "
-                        f"**T1:** ₹{result['t1']:.2f} | **T2:** ₹{result['t2']:.2f} | **T3:** ₹{result['t3']:.2f}"
-                    )
-                elif result["signal"] == "EXIT / BEARISH WARNING":
-                    st.warning("BEARISH HA ENGULFING — potential weakening/exit warning for this long option.")
-                else:
-                    st.info("WAIT — no confirmed Heikin Ashi engulfing signal on the latest completed option candle.")
-                st.caption(
-                    f"Completed candles: {result['bars']} | Signal candle: {result['signal_time']} | "
-                    f"History source: {st.session_state.tsq_option_sources.get(store_key, 'live snapshots only')}"
-                )
-                plot = frame.tail(250).set_index("time")[["close"]].copy()
-                plot["Channel mid"] = result["channel_mid"]
-                plot["Outer upper"] = result["outer_upper"]
-                plot["Outer lower"] = result["outer_lower"]
-                st.line_chart(plot, height=190)
+                st.caption("TSQ is calculated independently on completed 1m, 3m, 5m and 15m option-premium candles.")
+                tsq_results = []
+                for tf in (1, 3, 5, 15):
+                    tf_frame = resample_completed_option_bars(frame, tf)
+                    tsq_required = max(int(tsq_trend_len), int(tsq_stats_len), int(tsq_channel_len), int(tsq_ema_len), int(tsq_atr_len)) + 2
+                    if len(tf_frame) < tsq_required:
+                        result = {
+                            "ready": False,
+                            "reason": f"Need {tsq_required} completed {tf}m candles for configured TSQ lookbacks; available: {len(tf_frame)}."
+                        }
+                    else:
+                        result = calculate_tsq(
+                            tf_frame, trend_len=int(tsq_trend_len), stats_len=int(tsq_stats_len),
+                            stress_sigma=float(tsq_stress_sigma), channel_len=int(tsq_channel_len),
+                            use_ema_filter=True, ema_len=int(tsq_ema_len), atr_len=int(tsq_atr_len),
+                            sl_atr=float(tsq_sl_atr), rr=(1.0, 2.0, 3.0)
+                        )
+                    result["timeframe"] = f"{tf}m"
+                    result["source_bars"] = len(tf_frame)
+                    tsq_results.append(result)
+                tsq_table = []
+                for result in tsq_results:
+                    ready = result.get("ready", False)
+                    tsq_table.append({
+                        "Timeframe": result["timeframe"],
+                        "Status": "READY" if ready else "WARMING UP",
+                        "Signal": result.get("signal", "WAIT"),
+                        "Trend": result.get("trend", "WAIT"),
+                        "Buyer exhaustion": "YES" if result.get("buyer_exhaustion") else "NO",
+                        "Seller exhaustion": "YES" if result.get("seller_exhaustion") else "NO",
+                        "Stress Z": round(result["stress_z"], 2) if ready else "—",
+                        "Pearson R": round(result["pearson_r"], 3) if ready else "—",
+                        "Bars": result["source_bars"],
+                    })
+                st.dataframe(pd.DataFrame(tsq_table), use_container_width=True, hide_index=True)
+                for result in tsq_results:
+                    with st.expander(f"TSQ {result['timeframe']} — {result.get('signal','WAIT')}"):
+                        if not result.get("ready"):
+                            st.info(f"Need sufficient completed {result['timeframe']} premium candles. Available: {result['source_bars']}.")
+                            continue
+                        m1,m2,m3 = st.columns(3)
+                        m1.metric("TSQ signal", result["signal"])
+                        m2.metric("Premium trend", result["trend"])
+                        m3.metric("Stress Z-score", f"{result['stress_z']:.2f}")
+                        m4,m5,m6 = st.columns(3)
+                        m4.metric("HA EMA", f"₹{result['ema200']:.2f}")
+                        m5.metric("Pearson R", f"{result['pearson_r']:.3f}")
+                        m6.metric("Channel quality", result["channel_quality"])
+                        flags=[]
+                        if result["buyer_exhaustion"]: flags.append("Buyer exhaustion")
+                        if result["seller_exhaustion"]: flags.append("Seller exhaustion")
+                        if result["high_stress"]: flags.append("High stress")
+                        st.write("**Stress / exhaustion:** " + (", ".join(flags) if flags else "Normal / no exhaustion condition"))
+                        st.write(
+                            f"**Regression channel:** lower {result['outer_lower']:.2f} | "
+                            f"mid {result['channel_mid']:.2f} | upper {result['outer_upper']:.2f} | "
+                            f"width {result['channel_width_pct']:.2f}%"
+                        )
+                        if result["signal"] == "BUY OPTION":
+                            st.success("BULLISH HA ENGULFING — potential option-premium BUY; review manually.")
+                            st.write(
+                                f"**Entry:** ₹{result['entry']:.2f} | **SL:** ₹{result['sl']:.2f} | "
+                                f"**T1:** ₹{result['t1']:.2f} | **T2:** ₹{result['t2']:.2f} | **T3:** ₹{result['t3']:.2f}"
+                            )
+                        elif result["signal"] == "EXIT / BEARISH WARNING":
+                            st.warning("BEARISH HA ENGULFING — potential weakening/exit warning for this long option.")
+                        else:
+                            st.info("WAIT — no confirmed Heikin Ashi engulfing signal on this completed candle.")
+                        st.caption(f"Completed {result['timeframe']} candles: {result['bars']} | Signal candle: {result['signal_time']}")
+                        tf_frame = resample_completed_option_bars(frame, int(result["timeframe"][:-1]))
+                        if not tf_frame.empty:
+                            st.line_chart(tf_frame.tail(150).set_index("time")[["close"]], height=150)
+
     st.caption(
         "Indicator source attribution: Trend Stress Quant + HA Engulfing by MarkitTick, supplied by the user. "
         "The uploaded source declares CC BY-NC-SA 4.0; commercial use requires separate permission from the rights holder."
@@ -926,7 +942,7 @@ with tabs[5]:
 with tabs[6]:
     st.subheader("NR7 — Narrowest Range of Seven Bars | Options Breakout")
     st.caption("Runs independently on NIFTY CE/PE and SENSEX CE/PE option-premium candles. Reuses TSQ option candle history and live snapshot-built bars; makes no extra Dhan API calls.")
-    st.warning("BUY OPTION requires a completed one-minute premium candle to close above the previous NR7 candle high. A premium breakdown is an exit/avoid warning only, not a short-option recommendation. Live option bars are sampled from REST option-chain LTP snapshots and can miss intraminute moves.")
+    st.warning("NR7 uses completed 1m, 3m, 5m and 15m option-premium candles. A premium breakdown is an exit/avoid warning only, not a short-option recommendation. Live option bars are sampled from REST option-chain LTP snapshots and can miss intraminute moves.")
     monitors=st.session_state.get("tsq_option_monitors", {})
     sources=st.session_state.get("tsq_option_sources", {})
     any_contract=False
@@ -956,26 +972,47 @@ with tabs[6]:
                 snap_age=(datetime.now(IST)-snap_time).total_seconds() if snap_time is not None else None
                 if snap_age is None or snap_age>max(25,int(refresh)*3):
                     st.warning("Option-chain snapshot is stale. Do not treat the analysis as a live signal.")
-                result=calculate_nr7(frame,lookback=7,atr_period=int(nr7_atr_period),breakout_buffer_pct=float(nr7_buffer))
                 st.caption(f"Strike {float(contract['strike']):g} | Security ID {sid} | Premium ₹{float(contract['ltp']):.2f} | History: {sources.get(store_key,'not available')}")
-                if not result["ready"]:
-                    st.info(f"NR7 warming up: {result['bars']} / {result['required']} completed one-minute candles."); continue
-                c1,c2,c3=st.columns(3)
-                c1.metric("NR7 status","SETUP" if result["is_nr7"] else "NO SETUP")
-                c2.metric("Premium close",f"₹{result['close']:.2f}")
-                c3.metric("NR7 range",f"₹{result['setup_range']:.2f}")
-                st.write(f"**NR7 high:** ₹{result['setup_high']:.2f} | **NR7 low:** ₹{result['setup_low']:.2f} | **Breakout trigger:** ₹{result['upper_trigger']:.2f}")
-                if result["signal"]=="BUY OPTION":
-                    st.success(f"BUY {key} {side} — NR7 premium breakout confirmed")
-                    st.write(f"**Entry:** ₹{result['entry']:.2f} | **SL:** ₹{result['sl']:.2f}")
-                    st.write(f"**T1:** ₹{result['t1']:.2f} | **T2:** ₹{result['t2']:.2f} | **T3:** ₹{result['t3']:.2f}")
-                elif result["signal"]=="PREMIUM BREAKDOWN":
-                    st.warning("PREMIUM BREAKDOWN — avoid fresh long entry / review existing long option.")
-                else:
-                    st.info(result["reason"])
-                st.caption(f"Completed bars: {result['bars']} | Setup candle: {result['setup_time']} | Signal candle: {result['signal_time']} | ATR({int(nr7_atr_period)}): ₹{result['atr']:.2f}")
-                if not frame.empty:
-                    st.line_chart(frame.tail(100).set_index("time")[["close"]],height=150)
+                st.caption("NR7 is calculated independently on completed 1m, 3m, 5m and 15m option-premium candles.")
+                nr7_results=[]
+                for tf in (1,3,5,15):
+                    tf_frame=resample_completed_option_bars(frame,tf)
+                    result=calculate_nr7(tf_frame,lookback=7,atr_period=int(nr7_atr_period),breakout_buffer_pct=float(nr7_buffer))
+                    result["timeframe"]=f"{tf}m"
+                    nr7_results.append((result,tf_frame))
+                nr7_table=[]
+                for result,tf_frame in nr7_results:
+                    ready=result.get("ready",False)
+                    nr7_table.append({
+                        "Timeframe":result["timeframe"],
+                        "Status":"READY" if ready else "WARMING UP",
+                        "NR7":"ACTIVE" if ready and result.get("is_nr7") else "NO SETUP" if ready else "—",
+                        "Signal":result.get("signal","WAIT"),
+                        "Premium close":round(result["close"],2) if ready else "—",
+                        "Bars":len(tf_frame)
+                    })
+                st.dataframe(pd.DataFrame(nr7_table),use_container_width=True,hide_index=True)
+                for result,tf_frame in nr7_results:
+                    with st.expander(f"NR7 {result['timeframe']} — {result.get('signal','WAIT')}"):
+                        if not result.get("ready"):
+                            st.info(f"Need {result['required']} completed {result['timeframe']} premium candles; received {result['bars']}.")
+                            continue
+                        c1,c2,c3=st.columns(3)
+                        c1.metric("NR7 status","SETUP" if result["is_nr7"] else "NO SETUP")
+                        c2.metric("Premium close",f"₹{result['close']:.2f}")
+                        c3.metric("NR7 range",f"₹{result['setup_range']:.2f}")
+                        st.write(f"**NR7 high:** ₹{result['setup_high']:.2f} | **NR7 low:** ₹{result['setup_low']:.2f} | **Breakout trigger:** ₹{result['upper_trigger']:.2f}")
+                        if result["signal"]=="BUY OPTION":
+                            st.success(f"BUY {key} {side} — {result['timeframe']} NR7 premium breakout confirmed")
+                            st.write(f"**Entry:** ₹{result['entry']:.2f} | **SL:** ₹{result['sl']:.2f}")
+                            st.write(f"**T1:** ₹{result['t1']:.2f} | **T2:** ₹{result['t2']:.2f} | **T3:** ₹{result['t3']:.2f}")
+                        elif result["signal"]=="PREMIUM BREAKDOWN":
+                            st.warning("PREMIUM BREAKDOWN — avoid fresh long entry / review existing long option.")
+                        else:
+                            st.info(result["reason"])
+                        st.caption(f"Completed {result['timeframe']} bars: {result['bars']} | Setup candle: {result['setup_time']} | Signal candle: {result['signal_time']} | ATR({int(nr7_atr_period)}): ₹{result['atr']:.2f}")
+                        if not tf_frame.empty:
+                            st.line_chart(tf_frame.tail(100).set_index("time")[["close"]],height=140)
     if not any_contract:
         st.info("NR7 becomes available after TSQ initializes the current ATM CE and PE candle streams.")
 
@@ -997,12 +1034,12 @@ with tabs[8]:
         "Dhan SDK": "dhanhq",
         "index_feed": "WebSocket enabled; stale ticks fall back to REST snapshot" if use_ws else "Disabled; REST snapshot only",
         "option_chain": "Direct Dhan v2 REST POST /optionchain; raw HTTP/API errors exposed; shared 3.2s request spacing; 15-minute expiry cache; option-chain snapshots cached per underlying",
-        "delta_flip_monitor": "Historical OHLC seeds EMA/ATR; live tick-count bars drive estimated delta/volume filters",
+        "delta_flip_monitor": "Completed 1m/3m/5m/15m index bars; higher timeframes aggregate 1m OHLC and live tick-count proxy",
         "candle_storage": "SQLite data/delta_flip_candles.sqlite3 (deployment filesystem persistence is not guaranteed across rebuilds)",
         "v4_confirmation": "Index breakout + Delta Flip direction agreement + option-chain volume increment + liquidity filters",
         "v5_analytics": "1m/3m/5m/15m completed-bar EMA trend, Supertrend, price-only VWAP proxy, false-breakout scan, option premium strength ranking, price-only backtest",
-        "tsq_option_monitor": "User-supplied TSQ + HA Engulfing adapted to ATM option premiums; historical OPTIDX candles plus REST-snapshot live bars; completed-bar signals; no order execution",
-        "nr7_options": "NR7 narrowest range of 7 completed option candles; CE/PE premium-specific; close-confirmed; entry/SL/T1/T2/T3; reuses TSQ candle streams and makes no extra Dhan API calls",
+        "tsq_option_monitor": "TSQ + HA Engulfing on completed 1m/3m/5m/15m ATM option-premium candles; higher timeframes resampled from 1m source; no order execution",
+        "nr7_options": "NR7 narrowest range of 7 completed 1m/3m/5m/15m option candles; CE/PE premium-specific; close-confirmed; entry/SL/T1/T2/T3; reuses TSQ candle streams",
         "execution": "Manual only",
         "order_api_enabled": False,
         "underlyings": CFG["underlyings"],
